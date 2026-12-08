@@ -443,7 +443,7 @@ Section nav (Output, Home, Inputs, Light integrations, Backup) + a 700 px form +
 - **Home:** Location (place + lat/lon; used for the sun and Evening); North (compass + degrees); Ceiling (3.35 m) and Beams (3.10 m).
 - **Inputs:** Pro DJ Link network interface (select from the server's interfaces with IPs); Music Assistant (host + on/off); Home Assistant (host, Token…, on/off).
 - **Light integrations:** LIFX (broadcast address), Govee (multicast address), OpenRGB (host:port), each with on/off and a count of lights.
-- **Backup:** "Download backup" (one file with looks, zones, the home map, devices, inputs and settings; show the last download) and "Restore from a file…" (confirm dialog: "Restoring replaces everything here. Running looks stop first, then come back from the file.").
+- **Backup:** "Download backup" (one file with looks, zones, the home map, devices, inputs and settings; show the last download) and "Restore from a file…" (the card and its confirm dialog say: "Restoring replaces everything here. Running looks stop first, then come back from the file. Preview only stays as it is." The last sentence is 12.3's rule that a restore leaves preview only alone).
 - Changes save on blur/toggle with an inline "Saved" tick; invalid values show inline errors, never toasts.
 
 ### 8.10 Phone
@@ -660,7 +660,8 @@ PUT    /lights/{id}/placement        shape, position, rotation, size, ledOrder
 POST   /lights/{id}/placement/confirm
 POST   /lights/placement/guess       spread unplaced lights around their rooms (all unconfirmed)
 GET    /lights                       (today: /devices) · POST /lights/{id}/identify · PUT /lights/{id}/latency · DELETE /lights/{id}
-POST   /lights/discover · POST /lights/scan
+GET    /lights/{id}/latency/history  the last 60 s of the light's measured latency → LatencyHistory
+POST   /lights/scan                  find new lights → ScanResult
 
 GET    /looks · GET /looks/{id}
 POST   /looks                        save as new (body: full look, derivedFrom)
@@ -688,11 +689,75 @@ PUT    /inputs/home-assistant/entities
 GET    /signals                      catalogue with usedBy
 
 GET    /attention
-GET    /config · PUT /config
-GET    /backup (file download) · POST /backup/restore (multipart)
+GET    /settings · PUT /settings     typed; PUT takes a part → SettingsRead (/config stays the old UI's until F11)
+GET    /backup (file download) · POST /backup/restore (the file as the body) → SettingsRead
 ```
 
-**Overlays** (engine M6): `POST /running/overlay` plays a Home look (`scope: whole-home`; any other is a 400) over every running zone for `durationS` seconds, more than 0 and at most 3600 (a 422 otherwise), and answers 201 with its `Overlay`. `trigger` says what started it, `"api"` when it's left out; Home Assistant's triggers (engine M7) name theirs. One plays at a time, and a new one replaces it. `DELETE /running/overlay` ends it and answers 204 whether or not one plays; Stop all ends it too, and it ends by itself at `endsAt`. A restart doesn't bring it back. It shows on the lights that stream a running zone's frames, screened over them, so it never darkens them; idle lights and lights running their own effect don't show it. `endsAt` is UTC, and `progress` is the share played (0–1) when the message was made. The `running` channel pushes as an overlay starts and ends, and a client moves the bar on from `endsAt`.
+**Overlays** (engine M6): `POST /running/overlay` plays a Home look (`scope: whole-home`; any other is a 400) over every running zone for `durationS` seconds, more than 0 and at most 3600 (a 422 otherwise), and answers 201 with its `Overlay`. `trigger` says what started it, `"api"` when it's left out, and is 1 to 200 characters once trimmed (a 422 otherwise); Home Assistant's triggers (engine M7) name theirs. One plays at a time, and a new one replaces it. `DELETE /running/overlay` ends it and answers 204 whether or not one plays; Stop all ends it too, and it ends by itself at `endsAt`. A restart doesn't bring it back. It shows on the lights that stream a running zone's frames, screened over them, so it never darkens them; idle lights and lights running their own effect don't show it. `endsAt` is UTC, and `progress` is the share played (0–1) when the message was made. The `running` channel pushes as an overlay starts and ends, and a client moves the bar on from `endsAt`.
+
+**Light actions** (engine M7 slice 1, fixed 2026-12-07 so the engine and the web app build against one shape). A light is addressed by its id, never by its name, and the PC is one light: its parts act together. An id no light has is a 404. A refusal's `detail` is one sentence the page can show as it is.
+
+```ts
+// POST   /lights/{id}/identify → 202 { durationS: number }
+// PUT    /lights/{id}/latency  { overrideMs: number | null } → Light
+// DELETE /lights/{id}          → 204
+// GET    /lights/{id}/latency/history → LatencyHistory
+// POST   /lights/scan          → ScanResult
+interface ScanResult {
+  found: Id[]          // lights the engine didn't know: ['test-lamp']
+  back: Id[]           // lights that were offline and answered
+  lastScanAt: string   // when this scan ended, UTC ISO 8601
+}
+interface LatencyHistory {
+  everyS: number               // seconds between samples: 1
+  samples: (number | null)[]   // oldest first, at most 60, the last one now
+}
+```
+
+- **Identify** answers at once, then blinks the light white for `durationS` seconds (3). It's a 409 while the light is offline, while it's switched off (identify never switches a light on) and while preview only is on. It's a 409 too for a light the engine couldn't put back: one no zone holds that can't be read just then, and one a zone holds without sending to it (its look has crashed, or has switched it dark for good). A second identify while the light blinks answers 202 and changes nothing. Afterwards the light is as it was: a running look carries on, and a light no zone holds gets back the power and colour it had.
+- **Latency override:** `overrideMs` is the latency the engine uses for the light, in place of what it measures or estimates: 0 to 500 (a 422 outside; a zone renders at most 500 ms ahead), or `null` for Auto. It applies at once, is kept across restarts and is carried by backups. `latency.measuredMs` goes on saying what Auto would use.
+- **Remove** forgets the light: its place on the map, the groups it's in, its latency override. A running zone lets it go first, and it's left as it was before the zone took it; a light that can't be reached just then (it's offline, or preview only is on) is forgotten as it stands. A group left with no lights stays, empty. Nothing keeps a list of lights to ignore, so one that still answers on the network is found again by the next scan, as a new light.
+- **Scan** runs one scan now and answers when it ends, after about 10 s. Scans never overlap: one asked for during the engine's own (every 30 s) waits its turn. It runs under preview only too, since a scan sends no colours.
+- **`stats`** (12.4) carries what the Devices page keeps moving. Each light's entry gains `measured_ms`, what Auto would use, beside `latency_ms`, the latency in use (the override while one is set). `measured_ms` is null while the light is offline, as the history's samples are. The message gains `last_scan_at`: when the last scan ended, the engine's own or one asked for, UTC ISO 8601, null before the first.
+- **Latency history** (12.1, engine §6.3): `GET /lights/{id}/latency/history` answers the last 60 s of the light's `measured_ms`, a sample a second, oldest first. A sample is null for a second the light was offline (the PC's is its slowest online part's, null only while no part is online), and there are fewer than 60 while the engine has known the light for less than a minute. The history is kept in memory, so it starts again when the engine does. A light the engine can only estimate gives its estimate. A page asks as it opens a light's detail, then adds each `stats` message's `measured_ms` itself.
+- **`switchedOffBy`** joins `Light` and each entry of the `lights` channel (12.4): `Id | null`, the zone whose running look switched the light off (Goodnight's lights out), for as long as it still reads off. The status stays `switched-off`, and `statusSince` is when. It is null for a light switched off elsewhere, and for one a look switched off before the engine last started: no mark of that survives a start. Turning the look off puts the lights it names back as they were, switched on. One switched back on at the lamp is `idle`, as before.
+
+**Settings** (engine M7 slice 1, fixed 2026-12-07). `GET /settings` answers `SettingsRead`. `PUT /settings` takes any part of `Settings`, changes only the keys sent and answers `SettingsRead` too.
+
+```ts
+interface Settings {
+  output: {
+    previewOnly: boolean             // the transport channel still pushes it
+    brightnessCap: number            // 0–1; 1 is no cap
+    fps: number                      // PUT takes 30, 45, 60 or 90
+  }
+  prodjlink: { interface: string }                 // 'auto' (every interface), or the name of one of `interfaces`
+  lifx:    { enabled: boolean; address: string }   // where discovery broadcasts: '255.255.255.255'
+  govee:   { enabled: boolean; address: string }   // the multicast group a scan goes to: '239.255.255.250'
+  openrgb: { enabled: boolean; address: string }   // the OpenRGB server, 'host:port': '127.0.0.1:6742'
+}
+interface SettingsRead {
+  settings: Settings
+  interfaces: { name: string; address: string }[]       // the server's IPv4 interfaces: { name: 'eth0', address: '127.0.0.1' }
+  pendingRestart: string[]                              // dotted keys ('output.fps'): saved, in use when the engine next starts
+  lastBackup: { at: string; filename: string } | null   // the last GET /backup
+}
+```
+
+- **What applies when:** `output.previewOnly` and `output.brightnessCap` apply at once. Every other key is read as the engine starts: the PUT saves it, and `pendingRestart` names it until the engine next starts or the key is set back to what runs. The web app never restarts the engine.
+- **The cap** holds every LED of every light dj-ledfx drives to at most that share of full brightness, its colour kept, after the zone's brightness and an overlay. A light running its own effect is no brighter either, and the stage shows the capped colours.
+- **Bounds**, each a 422 that says the key's problem in one sentence: a `brightnessCap` outside 0–1; an `fps` that isn't one of the four; an `interface` that is neither `'auto'` nor the name of one of `interfaces`; a LIFX or Govee `address` that isn't an IPv4 address; an OpenRGB `address` that isn't `host` or `host:port` with a port of 1–65535 (6742 when it's left out). A saved value a PUT wouldn't take (the old UI can save one) is served as it is.
+- The home's rows (location, north, ceiling, beams) stay on `PUT /home`. An integration's light count is the client's, from `GET /lights`.
+- `/config` stays the old UI's, as it is, until F11. Both routes save the same settings, so `pendingRestart` counts a change made by either.
+- **Later slices** add a `musicAssistant` and a `homeAssistant` block, and a page draws no row for a block it isn't sent. A secret is write-only: no answer carries a token, only whether one is set, and a backup holds none.
+
+**Backup and restore** (engine M7 slice 1, fixed 2026-12-07).
+
+- `GET /backup` answers the file, TOML, with `Content-Disposition: attachment; filename="dj-ledfx-backup-2026-09-14.toml"` (the server's date). The engine notes the download, and `SettingsRead.lastBackup` says when and under which name. That note is in no backup and outlives a restore.
+- **The file** holds the saved looks with their stars and the recent ones, the groups, what runs in each zone, the home map with every light's place, the lights (each under its id, with its latency override), the tempo's saved state and the settings above. Nothing measured is in it.
+- `POST /backup/restore` takes the file's text as the request body (`Content-Type: application/toml`, not multipart) and answers `SettingsRead`, whose `pendingRestart` names the restored settings that wait for a start. A body that isn't a backup is a 400 that says why, and nothing has changed. A file from before the home map is refused that way too; the old page's import still takes one.
+- **Restore replaces.** Running looks stop first. Then the saved looks, the stars, the recent looks, the groups and the map are the file's alone: nothing saved here since the backup survives. A setting the file holds takes the file's value, but for preview only, which a restore leaves as it is here. Then the file's running looks start. A light the file doesn't hold stays known, with no place and in no group: it's on the network, and would only be found again. An item the engine can't read is skipped and logged, and never stops a restore.
+- The old UI's `/state/export`, `/state/import`, `/config/export` and `/config/import` stay as they are until F11; `/state/import` still merges.
 
 ### 12.4 WebSocket `/ws` v2
 
@@ -703,15 +768,15 @@ JSON envelope `{ "channel": string, ... }` as today, plus:
 | `beat` | client-chosen, ≤ 30 Hz | `bpm, beat_phase, bar_phase, bar, beat_in_bar, pitch_percent, source, stale, server_time` |
 | `decks` | on change | `[{ number, player, state: 'empty'|'cued'|'playing', bpm, pitch_percent, master }]` |
 | `running` | on change | `RunningZone[]`, `Overlay[]` |
-| `lights` | on change | `[{ id, status, statusSince, ownEffect }]` |
-| `stats` | 1 Hz | `[{ id, send_fps, latency_ms, dropped_pct }]` |
+| `lights` | on change | `[{ id, status, statusSince, ownEffect, switchedOffBy }]` |
+| `stats` | 1 Hz | `[{ id, send_fps, latency_ms, measured_ms, dropped_pct }]`, `last_scan_at` (Light actions, 12.3) |
 | `inputs` | on change + 1 Hz heartbeat | music (state, track, group, loudness, lufs, spectrum[32], onsets, updated_at), home assistant (state, entities), sun (`SunInput` below: elevation, azimuth, sunrise, sunset, path; null with no location) |
-| `signals` | when subscribed, 10 Hz | `{ name: value }` |
+| `signals` | when subscribed, 10 Hz | `values: { name: value }`, a value null while the signal has none (Signals below) |
 | `attention` | on change | `AttentionItem[]` |
 | `fx` | when subscribed, ≤ 30 Hz | optional: particles `[x,y,z,r,g,b,size]`, rings, planes, sun shafts per zone, for "Effects in space" |
 | `transport` | on change | `state` (stopped / playing / simulating) → preview only |
 
-Commands (client → server): `subscribe_beat {fps}`, `subscribe_frames {fps ≤ 60, lights?: Id[], streams?: ['live'|'preview']}`, `subscribe_signals {names?}`, `subscribe_fx {on}`, `tap {client_time}`.
+Commands (client → server): `subscribe_beat {fps}`, `subscribe_frames {fps ≤ 60, lights?: Id[], streams?: ['live'|'preview']}`, `subscribe_signals {on, names?}`, `subscribe_fx {on}`, `tap {client_time}`.
 
 **The `fx` payload** (engine M8, fixed 2026-10-14 so the engine and the web app build against one shape):
 
@@ -749,6 +814,51 @@ interface SunInput {
 
 Every number is rounded to 1 decimal. The path's points change only when a new 10-minute mark passes, so the copies the heartbeat sends between marks have the same path.
 
+**Signals** (engine M7 slice 2, fixed 2026-12-07). `GET /signals` answers `Signal[]`, the catalogue; the `signals` channel moves its values.
+
+```ts
+type SignalValue = number | string | boolean    // this slice's six are numbers
+interface Signal {
+  name: string                          // 'beat.phase'
+  source: InputKind | 'clock'           // the list's From
+  value: SignalValue | null             // as the answer was made; null while the signal has no value
+  range: [number, number] | null        // a number's ends: the meter, and a new binding's inMin and inMax
+  unit?: string | null                  // '°'; null where the signal has none
+  decimals?: number | null              // a number is sent rounded to this many places, and printed with them; null where there are none
+  usedBy: SignalUse[]
+}
+interface SignalUse {
+  via: 'look' | 'binding' | 'evening'   // its effects read the signal · one of its settings follows it · its Evening modifier
+  zoneId: Id                            // the running zone
+  lookId: Id | null                     // null: a look that isn't saved
+  lookName: string
+}
+interface SignalsMessage { channel: 'signals'; values: Record<string, SignalValue | null> }
+```
+
+| Signal | From | Range | Unit | Decimals | Without a value |
+|---|---|---|---|---|---|
+| `beat.phase` | `tempo` | 0–1 | | 2 | never: the clock always runs |
+| `bar.phase` | `tempo` | 0–1 | | 2 | never |
+| `bpm` | `tempo` | 30–300 | | 1 | never |
+| `sun.elevation` | `sun` | −90–90 | ° | 1 | while the home has no location; a look reading it uses its own default |
+| `sun.azimuth` | `sun` | 0–360 | ° | 0 | likewise |
+| `time.evening` | `clock` | 0–1 | | 2 | while the home has no location; a look reads its neutral, 0 |
+
+- **`usedBy`** lists the running zones whose look uses the signal, one entry a zone: `binding` when a setting of the look follows it; else `evening`, for `time.evening` when the look's Evening modifier is on; else `look`, when the look's `needs` or `uses` name the signal's `source`. A look that isn't running isn't listed, nor is a preview or an overlay. It changes only as what's running changes, so a client reads `GET /signals` again when `running` pushes. A later kind (a trigger's armed look) is a new `via` with its own keys, and a client leaves out one it doesn't know.
+- **The channel** sends every subscribed signal's value 10 times a second to a session that sent `subscribe_signals {on: true}`, until `{on: false}`: all of them, or only `names`. The ack carries `on` and the `names` it sends. A name the catalogue doesn't list is left out, with no error.
+- **No value** is `null`, in the catalogue and on the channel. None of the six goes stale. A later signal that does (music) eases to its neutral first, as engine §7.3 has it.
+- Music Assistant's signals (`loudness`, `spectrum.*`, `onset.*`) and Home Assistant's (`doorbell`, `bedtime`) arrive with their links, strings and booleans among their values. Their shapes aren't fixed here.
+- The engine's own `beat.dj` (a DJ's deck drives the clock) isn't in the catalogue, and nothing binds to it.
+
+**Bindings** (engine M7 slice 2, fixed 2026-12-07). The engine now runs `SettingValue.binding` (12.2); until now it refused a look that had one.
+
+- **What binds:** a layer's setting whose `SettingSchema` says `bindable`. Each is a number with a `min` and a `max`. Look modifiers, a layer's opacity and a zone's brightness don't bind.
+- **The value** is worked out for each frame, at the moment the frame is shown. With `s` the signal's value, `u = clamp((s − inMin) / (inMax − inMin), 0, 1)`; `curve: 'ease'` makes it `u²(3 − 2u)`; the target is `outMin + u · (outMax − outMin)`. `inMin` above `inMax`, or `outMin` above `outMax`, turns the map round. The setting moves toward its target with the time constant `smoothingMs` (63% of the way in that time; 0 follows at once), and a look starts on its target. A whole-number setting takes the nearest whole number.
+- **No value:** while the signal has none (`null`, a value that isn't a number, or a name the catalogue doesn't list) the setting rests at its own `value`, and moves between resting and following with the same smoothing. A stale signal eases to its neutral first (engine §7.3), and the binding follows it there.
+- **Needs and uses:** a binding changes neither. A bound look never waits for its signal's input, and `needs` and `uses` go on saying what the look's effects read. What follows what is in the look's own bindings and, while it runs, in the catalogue's `usedBy`.
+- **Bounds:** a 422 for a `signal` that is empty or longer than 64 characters, a number that isn't finite, `inMin` equal to `inMax`, a `smoothingMs` outside 0–10000 or a `curve` that is neither. A 400 with the reason, as for the setting's own value, for a binding on a setting that isn't bindable and for an `outMin` or `outMax` outside the setting's `min`–`max`. A saved look is never refused for a binding: its numbers are clamped, and one that can't be read is dropped, leaving the `value`.
+- **A signal the catalogue doesn't list** is accepted, since catalogues differ between homes and versions and a look must stay editable where its input is missing. Its binding rests until the signal exists.
 
 **Binary frame v2:** `[1B stream: 0x01 live | 0x02 preview][2B id_len LE][id UTF-8 (stable id)][4B seq LE][RGB × leds]`. Keep v1 behind a version handshake until the old UI is deleted.
 
